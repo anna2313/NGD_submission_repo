@@ -4,7 +4,7 @@
 #SBATCH --job-name=squisher-ct-test
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
-#SBATCH --exclude=gpu-biomed-[01,03,07,08]  # GPUs the ngd torch build (2.9.0+cu126, sm_50..sm_90) cannot run
+#SBATCH --exclude=gpu-biomed-[01,03,07,08,16]  # 01/03/07/08: GPUs the ngd torch build cannot run; 16: GPU not visible (2026-11)
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=6G
 #SBATCH --time=05:00:00          # 10 contexts x 40,000 steps at mixed batch sizes; worst case (several b2048
