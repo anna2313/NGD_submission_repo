@@ -1,0 +1,182 @@
+"""M1: marginal-likelihood regularisation in a two-task convnet with unequal data (one branch overfits, the other does not).
+
+Shared plain CIFAR-10 convnet trunk (width 64), head A: 10-class classification on N_A images, head B: 4-way rotation
+prediction on a small N_B-image subset (every image with all 4 rotations; overfits). Per-step loss = mean CE_A(batch
+m_A) + mean CE_B(batch m_B) (equal task weighting = task B tempered by N_A/N_B), plain Adam on the summed gradient.
+Prior: delta_g/(2 N_A) ||theta_g||^2 per group (trunk, head_a, head_b), the objective being the total tempered
+objective divided by N_A. Evidence curvature in the same units: H = N_A (m_A v_A + m_B v_B) with per-task Adam-style
+EMAs v_A, v_B of the squared per-task minibatch gradients kept on the side ("pertask"), or H = N_A m_A v-hat of the
+optimizer's shared accumulator of the summed gradient ("shared", control). Arms: none, fixed (global delta), fixed2
+(delta_trunk = delta_head_a, delta_head_b separately), pertask, shared.
+"""
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from cifar_models import build_convnet  # noqa: E402
+from cifar_shampoo_probe import load_cifar  # noqa: E402
+from lm_marglik_closed_v4 import hyper_update  # noqa: E402
+
+
+class TwoHead(nn.Module):
+    def __init__(self, width: int):
+        super().__init__()
+        self.trunk = build_convnet("plain", width)
+        feat = self.trunk.fc.in_features
+        self.trunk.fc = nn.Identity()
+        self.head_a = nn.Linear(feat, 10)
+        self.head_b = nn.Linear(feat, 4)
+
+    def forward(self, x, head: str):
+        h = self.trunk(x)
+        return self.head_a(h) if head == "a" else self.head_b(h)
+
+
+def group_of(name: str) -> str:
+    return "head_a" if name.startswith("head_a") else ("head_b" if name.startswith("head_b") else "trunk")
+
+
+def rot(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    return torch.stack([torch.rot90(xi, int(ki), dims=(1, 2)) for xi, ki in zip(x, k)])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n_a", type=int, default=8192)
+    ap.add_argument("--n_b", type=int, default=256)
+    ap.add_argument("--m_a", type=int, default=64)
+    ap.add_argument("--m_b", type=int, default=16)
+    ap.add_argument("--arm", default="pertask", choices=["none", "fixed", "fixed2", "pertask", "shared"])
+    ap.add_argument("--fixed_log10_delta", type=float, default=None)
+    ap.add_argument("--fixed_log10_delta_b", type=float, default=None, help="fixed2: head_b precision (trunk and head_a use --fixed_log10_delta)")
+    ap.add_argument("--steps", type=int, default=6000)
+    ap.add_argument("--burnin", type=int, default=500)
+    ap.add_argument("--update_every", type=int, default=500)
+    ap.add_argument("--hyper_steps", type=int, default=50)
+    ap.add_argument("--hyper_lr", type=float, default=0.1)
+    ap.add_argument("--init_log10_delta", type=float, default=0.0)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--beta2", type=float, default=0.999)
+    ap.add_argument("--width", type=int, default=64)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default="probes/results/cifar_multitask_marglik.jsonl")
+    args = ap.parse_args()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    (Xall, Yall), _ = load_cifar(dev)
+    dgen = torch.Generator().manual_seed(1234)
+    perm = torch.randperm(Xall.size(0), generator=dgen).to(dev)
+    xv, yv = Xall[perm[:5000]], Yall[perm[:5000]]
+    kv = torch.randint(0, 4, (5000,), generator=dgen).to(dev)  # fixed rotation labels for validation of task B
+    xva = xv
+    xvb = rot(xv, kv)
+    xa, ya = Xall[perm[5000 : 5000 + args.n_a]], Yall[perm[5000 : 5000 + args.n_a]]
+    xb = Xall[perm[5000 + args.n_a : 5000 + args.n_a + args.n_b]]
+    xb4 = torch.cat([torch.rot90(xb, k, dims=(2, 3)) for k in range(4)])  # all 4 rotations of the small subset
+    kb4 = torch.cat([torch.full((args.n_b,), k, device=dev) for k in range(4)])
+    N_A, N_B = args.n_a, xb4.size(0)
+
+    def evaluate(model):
+        model.eval()
+        with torch.no_grad():
+            la = sum(float(F.cross_entropy(model(xva[i : i + 500], "a"), yv[i : i + 500], reduction="sum")) for i in range(0, 5000, 500)) / 5000
+            aa = sum(float((model(xva[i : i + 500], "a").argmax(1) == yv[i : i + 500]).sum()) for i in range(0, 5000, 500)) / 5000
+            lb = sum(float(F.cross_entropy(model(xvb[i : i + 500], "b"), kv[i : i + 500], reduction="sum")) for i in range(0, 5000, 500)) / 5000
+            ab = sum(float((model(xvb[i : i + 500], "b").argmax(1) == kv[i : i + 500]).sum()) for i in range(0, 5000, 500)) / 5000
+            tb = sum(float(F.cross_entropy(model(xb4[i : i + 500], "b"), kb4[i : i + 500], reduction="sum")) for i in range(0, N_B, 500)) / N_B
+        model.train()
+        return {"val_loss_a": la, "val_acc_a": aa, "val_loss_b": lb, "val_acc_b": ab, "train_loss_b": tb}
+
+    torch.manual_seed(args.seed)
+    gen = torch.Generator().manual_seed(args.seed)
+    model = TwoHead(args.width).to(dev)
+    model.train()
+    named = list(model.named_parameters())
+    names = [n for n, _ in named]
+    groups = ["trunk", "head_a", "head_b"]
+    gid = {g: i for i, g in enumerate(groups)}
+    param_group = [gid[group_of(n)] for n in names]
+    gidx = torch.cat([torch.full((p.numel(),), param_group[i], dtype=torch.long) for i, (_, p) in enumerate(named)]).to(dev)
+    opt = torch.optim.Adam([p for _, p in named], lr=args.lr, betas=(0.9, args.beta2), eps=1e-8)
+    log_delta = torch.full((3,), args.init_log10_delta * math.log(10), dtype=torch.float64, device=dev)
+    if args.arm in ("fixed", "fixed2"):
+        log_delta.fill_(args.fixed_log10_delta * math.log(10))
+        if args.arm == "fixed2":
+            log_delta[gid["head_b"]] = args.fixed_log10_delta_b * math.log(10)
+    active = args.arm != "none"
+    v_a = [torch.zeros_like(p) for _, p in named]
+    v_b = [torch.zeros_like(p) for _, p in named]
+
+    class Obj:
+        def __init__(self, H):
+            theta = torch.cat([p.detach().flatten() for _, p in named]).double()
+            self.H = H.double().clamp_min(0)
+            self.th2 = torch.zeros(3, dtype=torch.float64, device=dev).index_add_(0, gidx, theta.pow(2))
+            self.P = torch.zeros(3, dtype=torch.float64, device=dev).index_add_(0, gidx, torch.ones_like(theta))
+
+        def logml(self, ld):
+            d = ld.exp()
+            return (-0.5 * d * self.th2 + 0.5 * self.P * ld).sum() - 0.5 * (self.H + d[gidx]).log().sum()
+
+        def gamma_over_P(self, ld):
+            d = ld.exp()
+            return (torch.zeros(3, dtype=torch.float64, device=dev).index_add_(0, gidx, self.H / (self.H + d[gidx])) / self.P).tolist()
+
+    history = []
+    t0 = time.time()
+    for step in range(1, args.steps + 1):
+        ia = torch.randint(0, N_A, (args.m_a,), generator=gen).to(dev)
+        ib = torch.randint(0, N_B, (args.m_b,), generator=gen).to(dev)
+        # task A gradient
+        model.zero_grad(set_to_none=True)
+        F.cross_entropy(model(xa[ia], "a"), ya[ia]).backward()
+        ga = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for _, p in named]
+        # task B gradient
+        model.zero_grad(set_to_none=True)
+        F.cross_entropy(model(xb4[ib], "b"), kb4[ib]).backward()
+        gb = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for _, p in named]
+        with torch.no_grad():
+            d = log_delta.exp().float()
+            for i, (_, p) in enumerate(named):
+                v_a[i].mul_(args.beta2).addcmul_(ga[i], ga[i], value=1 - args.beta2)
+                v_b[i].mul_(args.beta2).addcmul_(gb[i], gb[i], value=1 - args.beta2)
+                p.grad = ga[i] + gb[i]
+                if active:
+                    p.grad.add_(p, alpha=float(d[param_group[i]]) / N_A)
+        opt.step()
+        if step % args.update_every == 0:
+            rec = {"step": step, **evaluate(model), "seconds": time.time() - t0}
+            if args.arm in ("pertask", "shared") and step >= args.burnin:
+                bc2 = 1 - args.beta2**step
+                if args.arm == "pertask":
+                    H = N_A * torch.cat([(args.m_a * v_a[i] + args.m_b * v_b[i]).flatten() / bc2 for i in range(len(named))])
+                else:
+                    H = N_A * args.m_a * torch.cat([(opt.state[p]["exp_avg_sq"] / bc2).flatten() for _, p in named])
+                obj = Obj(H)
+                log_delta = hyper_update(obj, log_delta, args.hyper_steps, args.hyper_lr)
+                rec.update({"log10_delta": (log_delta / math.log(10)).tolist(), "gamma_over_P": obj.gamma_over_P(log_delta)})
+                print(f"{args.arm} step={step} A val={rec['val_loss_a']:.3f}/{rec['val_acc_a']:.3f} B val={rec['val_loss_b']:.3f}/{rec['val_acc_b']:.3f} train_b={rec['train_loss_b']:.3f} log10 delta=" + " ".join(f"{g}:{x:+.2f}" for g, x in zip(groups, rec["log10_delta"])), flush=True)
+            else:
+                print(f"{args.arm} step={step} A val={rec['val_loss_a']:.3f}/{rec['val_acc_a']:.3f} B val={rec['val_loss_b']:.3f}/{rec['val_acc_b']:.3f} train_b={rec['train_loss_b']:.3f}", flush=True)
+            history.append(rec)
+    final = evaluate(model)
+    out = {"arm": args.arm, "fixed_log10_delta": args.fixed_log10_delta, "fixed_log10_delta_b": args.fixed_log10_delta_b, "n_a": N_A, "n_b": N_B, "m_a": args.m_a, "m_b": args.m_b, "steps": args.steps, "seed": args.seed, "groups": groups,
+           **{"final_" + k: v for k, v in final.items()}, "final_log10_delta": (log_delta / math.log(10)).tolist() if active else None, "history": history, "seconds": time.time() - t0}
+    with open(args.out, "a") as fh:
+        fh.write(json.dumps(out) + "\n")
+    print(f"RESULT {args.arm} d={args.fixed_log10_delta} db={args.fixed_log10_delta_b} A {final['val_loss_a']:.3f}/{final['val_acc_a']:.3f} B {final['val_loss_b']:.3f}/{final['val_acc_b']:.3f} sum={final['val_loss_a'] + final['val_loss_b']:.3f}" + ((" log10 delta " + " ".join(f"{g}:{x:+.2f}" for g, x in zip(groups, out["final_log10_delta"]))) if active else ""), flush=True)
+
+
+if __name__ == "__main__":
+    main()
