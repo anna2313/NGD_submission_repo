@@ -2,8 +2,8 @@
 Same protocol as T6g (laplace-torch style): small training subset so the prior binds, plain Adam, one prior precision
 per parameter group entering the loss as sum_g delta_g/(2N) ||theta_g||^2 (sum-over-images likelihood convention, H = N F),
 every `update_every` steps after `burnin` 50 warm-started Adam steps on log delta_g maximising the diagonal Laplace
-evidence with curvature N F from a probe (eFIM or sampled-label MC Fisher) or N m v-hat from Adam. Arms: none, diag_free,
-diag_free_data, diag_probe, diag_mc, fixed (--fixed_log10_delta)."""
+evidence with curvature N F from a probe (eFIM or sampled-label MC Fisher) or N m v-hat from Adam. Arms: none, diag_gross,
+diag_gross_data, diag_probe, diag_mc, fixed (--fixed_log10_delta)."""
 
 import argparse
 import json
@@ -235,11 +235,12 @@ def main() -> None:
     ap.add_argument("--m", type=int, default=64)
     ap.add_argument(
         "--curvature",
-        default="diag_free",
+        default="diag_gross",
         choices=[
             "none",
-            "diag_free",
-            "diag_free_data",
+            "diag_gross",
+            "diag_gross_data",
+            "diag_squisher",
             "diag_probe",
             "diag_mc",
             "kron_probe",
@@ -378,7 +379,7 @@ def main() -> None:
         idx = torch.randint(0, N, (args.m,), generator=gen).to(dev)
         model.zero_grad(set_to_none=True)
         loss = F.cross_entropy(model(xs[idx]), ys[idx])
-        if active and args.curvature == "diag_free_data":
+        if active and args.curvature == "diag_gross_data":
             loss.backward()
             d = log_delta.exp().float()
             with torch.no_grad():
@@ -474,7 +475,7 @@ def main() -> None:
                             }
                             for k in names2d
                         }
-                elif args.curvature == "diag_free_data":
+                elif args.curvature == "diag_gross_data":
                     diag_curv = (
                         args.m
                         * torch.cat([(vd / bc2).flatten() for vd in v_data]).double()
@@ -509,6 +510,8 @@ def main() -> None:
                     )
                     if args.curvature == "diag_corrected":
                         diag_curv = diag_curv * (N - 1) / (N - args.m)
+                    elif args.curvature == "diag_squisher":
+                        diag_curv = diag_curv / args.m
                 if kfac is not None:
                     obj = KFACLaplace(
                         model,
